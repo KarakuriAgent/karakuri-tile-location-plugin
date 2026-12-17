@@ -1,0 +1,15 @@
+{
+  "id": "tile",
+  "name": "Tile 位置情報",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "description": "Tile の位置を定期的に記録し、現在地・登録地・移動履歴を道具と画面で見られます。登録地への到着・出発で Bot を起こします",
+  "entry": "./src/index.ts",
+  "capabilities": ["tools", "storage", "bots:event", "http", "ui"],
+  "ui": {
+    "pages": [
+      { "id": "location", "label": "位置", "icon": "map-pin", "entry": "./ui/page.html", "placement": "sidebar" }
+    ],
+    "settingsTab": { "label": "Tile 位置情報", "entry": "./ui/settings.html" }
+  }
+}

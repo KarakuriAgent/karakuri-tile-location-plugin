@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>位置</title>
+<style>
+:root { --bg:#fff; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --card:#fafafa; --accent:#2563eb; --enter:#16a34a; --exit:#dc2626; --move:#d97706; --track:#2563eb; }
+:root[data-theme="dark"] { --bg:#0a0a0a; --fg:#f4f4f5; --muted:#a1a1aa; --line:#27272a; --card:#141414; --accent:#60a5fa; --enter:#4ade80; --exit:#f87171; --move:#fbbf24; --track:#60a5fa; }
+* { box-sizing:border-box; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width:960px; margin:0 auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
+header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+h1 { font-size:18px; margin:0 auto 0 0; }
+select, input, button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:5px 10px; }
+button { cursor:pointer; }
+button:hover { border-color:var(--muted); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
+.now { display:flex; flex-wrap:wrap; gap:4px 16px; align-items:baseline; }
+.now .place { font-size:20px; font-weight:600; }
+.muted { color:var(--muted); }
+.err { color:var(--exit); }
+#map { position:relative; height:420px; overflow:hidden; border-radius:12px; border:1px solid var(--line); background:#ddd; touch-action:none; cursor:grab; user-select:none; }
+:root[data-theme="dark"] #map { background:#222; }
+:root[data-theme="dark"] #map .tiles { filter:brightness(.75) contrast(1.1) saturate(.8); }
+#map img { position:absolute; width:256px; height:256px; pointer-events:none; }
+#map svg { position:absolute; inset:0; pointer-events:none; }
+#map .zoom { position:absolute; right:8px; top:8px; display:flex; flex-direction:column; gap:4px; }
+#map .zoom button { width:32px; height:32px; padding:0; background:var(--bg); }
+#map .attr { position:absolute; right:0; bottom:0; font-size:11px; padding:1px 6px; background:rgba(255,255,255,.8); color:#333; }
+#map .empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--muted); }
+ul.events { list-style:none; margin:0; padding:0; }
+ul.events li { display:flex; gap:10px; padding:6px 0; border-top:1px solid var(--line); }
+ul.events li:first-child { border-top:0; }
+.time { font-variant-numeric:tabular-nums; color:var(--muted); min-width:3.2em; }
+.dot { width:10px; height:10px; border-radius:50%; margin-top:6px; flex:none; }
+.legend { display:flex; gap:12px; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+.legend label { display:flex; gap:4px; align-items:center; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>位置</h1>
+    <select id="tile" aria-label="Tile"></select>
+    <button id="prev" aria-label="前の日">◀</button>
+    <input id="date" type="date" aria-label="日付">
+    <button id="next" aria-label="次の日">▶</button>
+    <button id="reload">更新</button>
+  </header>
+  <section class="card now" id="now"><span class="muted">読み込み中…</span></section>
+  <div id="map"><div class="tiles"></div><svg></svg><div class="zoom"><button id="zin" aria-label="拡大">＋</button><button id="zout" aria-label="縮小">－</button><button id="zfit" aria-label="全体">⤢</button></div><div class="attr">© OpenStreetMap contributors</div></div>
+  <div class="legend">
+    <label><input type="checkbox" id="acc" checked> 誤差 200 m 以内の点だけ</label>
+    <span id="stat"></span>
+  </div>
+  <section class="card">
+    <ul class="events" id="events"></ul>
+  </section>
+  <div class="muted" id="watcher"></div>
+</main>
+<script>
+// ── 親画面とのブリッジ（@karakuri/plugin-sdk/ui と同じやりとり） ──
+const P = "karakuri:plugin:v1";
+let seq = 0;
+const pending = new Map();
+window.addEventListener("message", (e) => {
+  if (e.source !== window.parent) return;
+  const m = e.data;
+  if (!m || m.protocol !== P) return;
+  if (m.event === "theme.changed") { document.documentElement.dataset.theme = m.theme; return; }
+  const p = pending.get(m.id);
+  if (!p) return;
+  pending.delete(m.id);
+  m.ok ? p.resolve(m.result) : p.reject(new Error(m.error || "失敗しました"));
+});
+function call(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = "r" + (++seq);
+    pending.set(id, { resolve, reject });
+    window.parent.postMessage({ protocol: P, id, method, params }, "*");
+    setTimeout(() => { if (pending.delete(id)) reject(new Error("時間切れです")); }, 30000);
+  });
+}
+async function api(path, method = "GET", body) {
+  const r = await call("api.request", { method, path, body });
+  if (!r.ok) throw new Error((r.body && r.body.error && (r.body.error.message || r.body.error)) || ("HTTP " + r.status));
+  return r.body;
+}
+
+// ── 日時 ──
+const JST = 9 * 3600e3;
+const jst = (iso) => new Date(Date.parse(iso) + JST).toISOString();
+const hhmm = (iso) => jst(iso).slice(11, 16);
+const today = () => new Date(Date.now() + JST).toISOString().slice(0, 10);
+const shiftDate = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * 86400e3).toISOString().slice(0, 10);
+function ago(sec) {
+  if (sec == null) return "";
+  if (sec < 90) return "たった今";
+  if (sec < 3600) return Math.round(sec / 60) + " 分前";
+  if (sec < 86400) return Math.round(sec / 3600) + " 時間前";
+  return Math.round(sec / 86400) + " 日前";
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+// ── 地図（Web メルカトル。画像はプラグインの API から受け取る） ──
+const mapEl = document.getElementById("map");
+const tilesEl = mapEl.querySelector(".tiles");
+const svg = mapEl.querySelector("svg");
+const imgCache = new Map();
+const map = { z: 14, cx: 0, cy: 0, layers: { track: [], events: [], places: {}, current: null } };
+const project = (lat, lon, z) => {
+  const s = 256 * 2 ** z, sin = Math.sin(lat * Math.PI / 180);
+  return [(lon + 180) / 360 * s, (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * s];
+};
+function setCenter(lat, lon) { [map.cx, map.cy] = project(lat, lon, map.z); }
+function centerLatLon() {
+  const s = 256 * 2 ** map.z;
+  const lon = map.cx / s * 360 - 180;
+  const n = Math.PI - 2 * Math.PI * map.cy / s;
+  return [180 / Math.PI * Math.atan(Math.sinh(n)), lon];
+}
+function zoomTo(z) {
+  const [lat, lon] = centerLatLon();
+  map.z = Math.max(3, Math.min(19, z));
+  setCenter(lat, lon);
+  render();
+}
+function fit() {
+  const pts = [...map.layers.track.map((p) => [p.latitude, p.longitude]), ...map.layers.events.filter((e) => e.latitude != null).map((e) => [e.latitude, e.longitude])];
+  if (map.layers.current) pts.push(map.layers.current);
+  if (!pts.length) pts.push(...Object.values(map.layers.places).map((p) => [p.lat, p.lon]));
+  if (!pts.length) { map.z = 5; setCenter(36.5, 138); render(); return; }
+  const W = mapEl.clientWidth, H = mapEl.clientHeight;
+  for (let z = 17; z >= 3; z--) {
+    const xy = pts.map(([a, b]) => project(a, b, z));
+    const xs = xy.map((p) => p[0]), ys = xy.map((p) => p[1]);
+    if (Math.max(...xs) - Math.min(...xs) < W - 60 && Math.max(...ys) - Math.min(...ys) < H - 60 || z === 3) {
+      map.z = z;
+      map.cx = (Math.max(...xs) + Math.min(...xs)) / 2;
+      map.cy = (Math.max(...ys) + Math.min(...ys)) / 2;
+      break;
+    }
+  }
+  render();
+}
+function loadTile(z, x, y) {
+  const key = z + "/" + x + "/" + y;
+  if (!imgCache.has(key)) {
+    imgCache.set(key, api("/maptile/" + key).then((r) => "data:" + r.mimeType + ";base64," + r.data).catch(() => { imgCache.delete(key); return null; }));
+  }
+  return imgCache.get(key);
+}
+let frame = 0;
+function render() {
+  cancelAnimationFrame(frame);
+  frame = requestAnimationFrame(draw);
+}
+function draw() {
+  const W = mapEl.clientWidth, H = mapEl.clientHeight, z = map.z, n = 2 ** z;
+  const ox = map.cx - W / 2, oy = map.cy - H / 2;
+  const want = new Set();
+  for (let tx = Math.floor(ox / 256); tx <= Math.floor((ox + W) / 256); tx++) {
+    for (let ty = Math.floor(oy / 256); ty <= Math.floor((oy + H) / 256); ty++) {
+      if (ty < 0 || ty >= n) continue;
+      const x = ((tx % n) + n) % n;
+      const key = z + "/" + x + "/" + ty;
+      want.add(key);
+      let img = tilesEl.querySelector('img[data-k="' + key + '"][data-tx="' + tx + '"]');
+      if (!img) {
+        img = document.createElement("img");
+        img.dataset.k = key; img.dataset.tx = tx; img.alt = "";
+        tilesEl.appendChild(img);
+        loadTile(z, x, ty).then((src) => { if (src) img.src = src; });
+      }
+      img.style.left = (tx * 256 - ox) + "px";
+      img.style.top = (ty * 256 - oy) + "px";
+    }
+  }
+  for (const img of [...tilesEl.children]) if (!want.has(img.dataset.k)) img.remove();
+
+  const px = (lat, lon) => { const [x, y] = project(lat, lon, z); return [x - ox, y - oy]; };
+  const mPerPx = (lat) => 156543.03 * Math.cos(lat * Math.PI / 180) / n;
+  let out = "";
+  for (const [name, p] of Object.entries(map.layers.places)) {
+    const [x, y] = px(p.lat, p.lon);
+    out += '<circle cx="' + x + '" cy="' + y + '" r="' + (p.radius_m / mPerPx(p.lat)) + '" fill="var(--enter)" fill-opacity=".12" stroke="var(--enter)" stroke-width="1.5"/>';
+    out += '<text x="' + x + '" y="' + (y - 6) + '" text-anchor="middle" font-size="12" fill="var(--fg)" paint-order="stroke" stroke="var(--bg)" stroke-width="3">' + esc(p.label || name) + "</text>";
+  }
+  const track = map.layers.track;
+  if (track.length) {
+    out += '<polyline fill="none" stroke="var(--track)" stroke-width="3" stroke-opacity=".75" stroke-linejoin="round" points="' + track.map((p) => px(p.latitude, p.longitude).join(",")).join(" ") + '"/>';
+    for (const p of track) { const [x, y] = px(p.latitude, p.longitude); out += '<circle cx="' + x + '" cy="' + y + '" r="2" fill="var(--track)"/>'; }
+  }
+  for (const e of map.layers.events) {
+    if (e.latitude == null) continue;
+    const [x, y] = px(e.latitude, e.longitude);
+    out += '<circle cx="' + x + '" cy="' + y + '" r="6" fill="var(--' + e.event + ')" stroke="var(--bg)" stroke-width="2"/>';
+  }
+  if (map.layers.current) {
+    const [x, y] = px(map.layers.current[0], map.layers.current[1]);
+    out += '<circle cx="' + x + '" cy="' + y + '" r="9" fill="var(--accent)" stroke="#fff" stroke-width="3"/>';
+  }
+  svg.innerHTML = out;
+}
+let drag = null;
+mapEl.addEventListener("pointerdown", (e) => { if (e.target.closest("button")) return; drag = { x: e.clientX, y: e.clientY }; mapEl.setPointerCapture(e.pointerId); mapEl.style.cursor = "grabbing"; });
+mapEl.addEventListener("pointermove", (e) => { if (!drag) return; map.cx -= e.clientX - drag.x; map.cy -= e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY }; render(); });
+const endDrag = () => { drag = null; mapEl.style.cursor = ""; };
+mapEl.addEventListener("pointerup", endDrag);
+mapEl.addEventListener("pointercancel", endDrag);
+mapEl.addEventListener("wheel", (e) => { e.preventDefault(); zoomTo(map.z + (e.deltaY < 0 ? 1 : -1)); }, { passive: false });
+document.getElementById("zin").onclick = () => zoomTo(map.z + 1);
+document.getElementById("zout").onclick = () => zoomTo(map.z - 1);
+document.getElementById("zfit").onclick = fit;
+new ResizeObserver(render).observe(mapEl);
+
+// ── 画面 ──
+const $ = (id) => document.getElementById(id);
+const EV = { enter: "着いた", exit: "出た", move: "移動" };
+let data = null;
+
+async function load(keepView) {
+  const q = new URLSearchParams();
+  if ($("tile").value) q.set("tile", $("tile").value);
+  q.set("date", $("date").value || today());
+  try {
+    data = await api("/overview?" + q);
+  } catch (e) {
+    $("now").innerHTML = '<span class="err">' + esc(e.message) + "</span>";
+    return;
+  }
+  const sel = $("tile");
+  sel.innerHTML = data.aliases.map((a) => '<option value="' + esc(a.alias) + '">' + esc(a.label || a.alias) + "</option>").join("");
+  if (data.tile) sel.value = data.tile;
+  sel.hidden = data.aliases.length < 2;
+  $("date").value = data.date;
+  $("next").disabled = data.date >= today();
+
+  const c = data.current;
+  if (!data.aliases.length) {
+    $("now").innerHTML = '<span class="muted">Tile がまだ登録されていません。設定の「Tile 位置情報」で、アカウントと見張る Tile を設定してください。</span>';
+  } else if (!c) {
+    $("now").innerHTML = '<span class="muted">位置がありません</span>';
+  } else if (c.error) {
+    $("now").innerHTML = '<span class="err">' + esc(c.error) + "</span>";
+  } else {
+    $("now").innerHTML =
+      '<span class="place">' + esc(c.place_label || (c.place ? c.place : "登録地の外")) + "</span>" +
+      "<span>" + esc(c.label || c.alias || c.name) + "</span>" +
+      '<span class="muted">' + (c.last_seen ? hhmm(c.last_seen) + "（" + ago(c.last_seen_age_sec) + "）" : "") + "</span>" +
+      '<span class="muted">' + (c.accuracy_m != null ? "誤差 約 " + Math.round(c.accuracy_m) + " m" : "") + "</span>" +
+      '<span class="muted">' + (c.latitude != null ? c.latitude.toFixed(5) + ", " + c.longitude.toFixed(5) : "") + "</span>";
+  }
+  draw2(keepView);
+  const evs = data.events;
+  $("events").innerHTML = evs.length
+    ? evs.map((e) => '<li><span class="time">' + hhmm(e.detected_at) + '</span><span class="dot" style="background:var(--' + e.event + ')"></span><span>' +
+        esc(EV[e.event]) + (e.place ? "：" + esc((data.places[e.place] || {}).label || e.place) : "") +
+        (e.distance_m ? ' <span class="muted">' + Math.round(e.distance_m) + " m</span>" : "") + "</span></li>").join("")
+    : '<li class="muted">この日の出来事はありません</li>';
+  const w = data.watcher;
+  $("watcher").textContent = (w.last_poll ? "最後に読んだ時刻 " + hhmm(w.last_poll) : "まだ読んでいません") + (w.last_error ? "　エラー: " + w.last_error : "");
+}
+function draw2(keepView) {
+  const strict = $("acc").checked;
+  map.layers.track = data.track.filter((p) => !strict || p.accuracy_m == null || p.accuracy_m <= 200);
+  map.layers.events = data.events;
+  map.layers.places = data.places;
+  const c = data.current;
+  map.layers.current = c && !c.error && c.latitude != null && data.date === today() ? [c.latitude, c.longitude] : null;
+  $("stat").textContent = map.layers.track.length + " 点";
+  const empty = mapEl.querySelector(".empty");
+  if (empty) empty.remove();
+  if (keepView) render(); else fit();
+}
+$("acc").onchange = () => data && draw2(false);
+$("tile").onchange = () => load(false);
+$("date").onchange = () => load(false);
+$("prev").onclick = () => { $("date").value = shiftDate($("date").value || today(), -1); load(false); };
+$("next").onclick = () => { $("date").value = shiftDate($("date").value || today(), 1); load(false); };
+$("reload").onclick = () => load(true);
+
+call("host.getContext").then((ctx) => { document.documentElement.dataset.theme = ctx.theme; }).catch(() => {});
+$("date").value = today();
+load(false);
+setInterval(() => { if (!document.hidden && $("date").value === today()) load(true); }, 120000);
+</script>
+</body>
+</html>

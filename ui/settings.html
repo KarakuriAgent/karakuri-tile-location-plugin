@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tile 位置情報の設定</title>
+<style>
+:root { --bg:#fff; --fg:#18181b; --muted:#71717a; --line:#e4e4e7; --card:#fafafa; --accent:#2563eb; --err:#dc2626; }
+:root[data-theme="dark"] { --bg:#0a0a0a; --fg:#f4f4f5; --muted:#a1a1aa; --line:#27272a; --card:#141414; --accent:#60a5fa; --err:#f87171; }
+* { box-sizing:border-box; }
+html, body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width:760px; margin:0 auto; padding:16px; display:flex; flex-direction:column; gap:16px; }
+h1 { font-size:18px; margin:0; }
+h2 { font-size:15px; margin:0 0 8px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:10px 14px; }
+label.f { display:flex; flex-direction:column; gap:3px; font-size:13px; }
+label.c { display:flex; gap:6px; align-items:center; }
+.hint { font-size:12px; color:var(--muted); }
+select, input, textarea, button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:5px 8px; }
+textarea { width:100%; min-height:56px; resize:vertical; }
+button { cursor:pointer; }
+button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+button.danger { color:var(--err); }
+.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.muted { color:var(--muted); }
+.err { color:var(--err); }
+table { width:100%; border-collapse:collapse; }
+td, th { text-align:left; padding:6px 4px; border-top:1px solid var(--line); vertical-align:middle; font-weight:normal; }
+th { color:var(--muted); font-size:12px; border-top:0; }
+td input[type="text"] { width:100%; min-width:70px; }
+.place { border-top:1px solid var(--line); padding:10px 0; }
+.place:first-child { border-top:0; padding-top:0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tile 位置情報</h1>
+  <div class="card">
+    <div class="row"><span id="status" class="muted">読み込み中…</span></div>
+    <div class="row" style="margin-top:8px">
+      <button id="pollNow">今すぐ位置を読む</button>
+      <button id="toAccount">アカウントの設定を開く</button>
+    </div>
+    <div class="hint" style="margin-top:6px">Tile のメールアドレスとパスワードは、設定の「プラグイン」にある、このプラグインの「プラグイン設定」で入力します。</div>
+  </div>
+
+  <section class="card">
+    <h2>Bot への知らせ</h2>
+    <div class="grid">
+      <label class="f">知らせる Bot
+        <select id="notify_bot_id"><option value="">（知らせない）</option></select>
+      </label>
+      <label class="c"><input type="checkbox" id="notify_enabled"> 知らせる（記録はいつでも残ります）</label>
+      <label class="c"><input type="checkbox" id="notify_move"> 登録地の外で大きく動いたときも知らせる</label>
+      <label class="f">大きく動いたとみなす距離（m）<input type="number" id="move_threshold_m" min="50"></label>
+      <label class="f">知らせない時間帯の始まり<input type="time" id="quiet_start"></label>
+      <label class="f">知らせない時間帯の終わり<input type="time" id="quiet_end"></label>
+    </div>
+    <label class="f" style="margin-top:10px">毎回の知らせに添える指示
+      <textarea id="default_instruction" placeholder="例: 到着・出発を短く伝えて"></textarea>
+    </label>
+    <details style="margin-top:8px">
+      <summary class="muted">細かい設定</summary>
+      <div class="grid" style="margin-top:8px">
+        <label class="f">位置を読む間隔（秒、30 以上）<input type="number" id="poll_interval_sec" min="30"></label>
+        <label class="f">出たとみなすまでの余白（m）<input type="number" id="exit_margin_m" min="0"></label>
+        <label class="f">判定に使う誤差の上限（m）<input type="number" id="max_accuracy_m" min="0"></label>
+      </div>
+    </details>
+    <div class="row" style="margin-top:10px">
+      <button class="primary" id="saveSettings">保存</button>
+      <span class="muted">試しに知らせる：</span>
+      <select id="testEvent"><option value="exit">出た</option><option value="enter">着いた</option><option value="move">移動</option></select>
+      <select id="testPlace"></select>
+      <button id="test">送る</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>登録地</h2>
+    <div id="places"></div>
+    <div class="row" style="margin-top:8px"><button id="addPlace">登録地を追加</button></div>
+  </section>
+
+  <section class="card">
+    <h2>Tile</h2>
+    <div class="hint">別名を付けた Tile を、道具や画面で名前で呼べます。「見張る」をオンにした Tile の位置を記録し、出入りを知らせます。</div>
+    <div style="overflow-x:auto"><table id="tiles"></table></div>
+    <div class="row" style="margin-top:8px"><button id="loadTiles">Tile の一覧を取り直す</button></div>
+  </section>
+
+  <section class="card">
+    <h2>tile-api から取り込む</h2>
+    <div class="hint">tile-api のフォルダから、移動の記録・測位点・登録地・設定・別名（tiles.yaml）・端末 ID を取り込みます。移動の記録と測位点は置き換わります。</div>
+    <div class="row" style="margin-top:8px">
+      <input type="text" id="importDir" value="~/workspace/tile-api" style="flex:1; min-width:220px">
+      <button id="import">取り込む</button>
+    </div>
+  </section>
+</main>
+<script>
+const P = "karakuri:plugin:v1";
+let seq = 0;
+const pending = new Map();
+window.addEventListener("message", (e) => {
+  if (e.source !== window.parent) return;
+  const m = e.data;
+  if (!m || m.protocol !== P) return;
+  if (m.event === "theme.changed") { document.documentElement.dataset.theme = m.theme; return; }
+  const p = pending.get(m.id);
+  if (!p) return;
+  pending.delete(m.id);
+  m.ok ? p.resolve(m.result) : p.reject(new Error(m.error || "失敗しました"));
+});
+function call(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = "r" + (++seq);
+    pending.set(id, { resolve, reject });
+    window.parent.postMessage({ protocol: P, id, method, params }, "*");
+    setTimeout(() => { if (pending.delete(id)) reject(new Error("時間切れです")); }, 60000);
+  });
+}
+async function api(path, method = "GET", body) {
+  const r = await call("api.request", { method, path, body });
+  if (!r.ok) throw new Error((r.body && r.body.error && (r.body.error.message || r.body.error)) || ("HTTP " + r.status));
+  return r.body;
+}
+const notify = (msg, kind) => call("host.notify", { message: msg, kind }).catch(() => {});
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const hhmm = (iso) => new Date(Date.parse(iso) + 9 * 3600e3).toISOString().slice(5, 16).replace("T", " ");
+/** iframe では confirm() が使えないので、2 回押して確かめる */
+function armed(btn, label) {
+  if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = btn.dataset.orig; return true; }
+  btn.dataset.orig = btn.textContent; btn.dataset.armed = "1"; btn.textContent = label;
+  setTimeout(() => { if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = btn.dataset.orig; } }, 4000);
+  return false;
+}
+async function act(fn, ok) {
+  try { const r = await fn(); if (ok) notify(typeof ok === "function" ? ok(r) : ok, "success"); return r; }
+  catch (e) { notify(e.message, "error"); }
+}
+
+let view = null;
+const NUM = ["move_threshold_m", "poll_interval_sec", "exit_margin_m", "max_accuracy_m"];
+const BOOL = ["notify_enabled", "notify_move"];
+const STR = ["quiet_start", "quiet_end", "default_instruction", "notify_bot_id"];
+
+function renderStatus() {
+  const w = view.watcher, c = view.counts;
+  const watched = view.aliases.filter((a) => a.watch).length;
+  let s = "記録: 移動 " + c.events + " 件・測位点 " + c.fixes + " 点。見張っている Tile: " + watched + " 個。";
+  s += w.last_poll ? "最後に読んだ: " + hhmm(w.last_poll) + "。" : "まだ読んでいません。";
+  if (w.last_notify) s += "最後の知らせ: " + hhmm(w.last_notify.at) + " " + w.last_notify.result + "。";
+  $("status").innerHTML = esc(s) + (w.last_error ? '<br><span class="err">エラー: ' + esc(w.last_error) + "</span>" : "");
+}
+
+function renderSettings() {
+  const st = view.settings;
+  for (const k of NUM) $(k).value = st[k];
+  for (const k of BOOL) $(k).checked = !!st[k];
+  for (const k of STR) if (k !== "notify_bot_id") $(k).value = st[k] || "";
+  $("notify_bot_id").value = st.notify_bot_id || "";
+  $("testPlace").innerHTML = Object.entries(view.places).map(([n, p]) => '<option value="' + esc(n) + '">' + esc(p.label || n) + "</option>").join("");
+}
+
+function placeForm(name, p) {
+  const d = document.createElement("div");
+  d.className = "place";
+  d.innerHTML =
+    '<div class="grid">' +
+    '<label class="f">ID（英数字）<input type="text" data-k="id" value="' + esc(name) + '"' + (name ? " disabled" : "") + ' placeholder="office"></label>' +
+    '<label class="f">名前<input type="text" data-k="label" value="' + esc(p.label) + '" placeholder="会社"></label>' +
+    '<label class="f">緯度<input type="number" step="any" data-k="lat" value="' + esc(p.lat) + '"></label>' +
+    '<label class="f">経度<input type="number" step="any" data-k="lon" value="' + esc(p.lon) + '"></label>' +
+    '<label class="f">半径（m）<input type="number" data-k="radius_m" value="' + esc(p.radius_m ?? 250) + '"></label>' +
+    '<label class="c"><input type="checkbox" data-k="notify_enter"' + (p.notify_enter !== false ? " checked" : "") + "> 着いたら知らせる</label>" +
+    '<label class="c"><input type="checkbox" data-k="notify_exit"' + (p.notify_exit !== false ? " checked" : "") + "> 出たら知らせる</label>" +
+    "</div>" +
+    '<label class="f" style="margin-top:8px">この場所での指示<textarea data-k="instruction" placeholder="例: 到着したら今日の予定を教えて">' + esc(p.instruction) + "</textarea></label>" +
+    '<div class="row" style="margin-top:6px"><button class="primary" data-a="save">保存</button><button data-a="here">今の位置を入れる</button>' +
+    (name ? '<button class="danger" data-a="del">削除</button>' : '<button data-a="cancel">やめる</button>') + "</div>";
+  const get = (k) => d.querySelector('[data-k="' + k + '"]');
+  d.addEventListener("click", async (e) => {
+    const a = e.target.dataset && e.target.dataset.a;
+    if (!a) return;
+    if (a === "cancel") { d.remove(); return; }
+    if (a === "del") {
+      if (!armed(e.target, "もう一度押すと削除")) return;
+      await act(() => api("/places/" + encodeURIComponent(name), "DELETE"), "削除しました");
+      return reload();
+    }
+    if (a === "here") {
+      const o = await act(() => api("/overview"));
+      const c = o && o.current;
+      if (!c || c.error || c.latitude == null) { notify("今の位置が分かりません", "error"); return; }
+      get("lat").value = c.latitude; get("lon").value = c.longitude;
+      return;
+    }
+    if (a === "save") {
+      const id = name || get("id").value.trim();
+      const body = {
+        label: get("label").value, lat: Number(get("lat").value), lon: Number(get("lon").value), radius_m: Number(get("radius_m").value),
+        notify_enter: get("notify_enter").checked, notify_exit: get("notify_exit").checked, instruction: get("instruction").value,
+      };
+      if (!id) { notify("ID を入れてください", "error"); return; }
+      const r = await act(() => api("/places/" + encodeURIComponent(id), "PUT", body), "保存しました");
+      if (r) reload();
+    }
+  });
+  return d;
+}
+
+function renderPlaces() {
+  const box = $("places");
+  box.innerHTML = "";
+  const entries = Object.entries(view.places);
+  if (!entries.length) box.innerHTML = '<div class="muted">まだありません</div>';
+  for (const [n, p] of entries) box.appendChild(placeForm(n, p));
+}
+
+async function renderTiles(refresh) {
+  const t = $("tiles");
+  let list;
+  try {
+    list = (await api("/tiles" + (refresh ? "?refresh=1" : ""))).tiles;
+  } catch (e) {
+    // Tile に繋がらなくても、登録済みの別名は編集できるようにする
+    list = view.aliases.map((a) => ({ uuid: a.uuid, name: "", alias: a.alias, label: a.label, is_default: a.is_default, watch: a.watch, last_seen: null }));
+    notify(e.message, "error");
+  }
+  t.innerHTML = "<tr><th>Tile</th><th>別名</th><th>表示名</th><th>既定</th><th>見張る</th><th></th></tr>" +
+    list.map((x) =>
+      '<tr data-uuid="' + esc(x.uuid) + '"><td>' + esc(x.name || x.uuid.slice(0, 8)) +
+      (x.last_seen ? '<div class="hint">' + hhmm(x.last_seen) + "</div>" : "") + "</td>" +
+      '<td><input type="text" data-k="alias" value="' + esc(x.alias || "") + '" placeholder="me"></td>' +
+      '<td><input type="text" data-k="label" value="' + esc(x.label || "") + '"></td>' +
+      '<td><input type="radio" name="def" data-k="is_default"' + (x.is_default ? " checked" : "") + "></td>" +
+      '<td><input type="checkbox" data-k="watch"' + (x.watch ? " checked" : "") + "></td>" +
+      '<td><button data-a="save">保存</button>' + (x.alias ? ' <button class="danger" data-a="del">外す</button>' : "") + "</td></tr>").join("");
+}
+$("tiles").addEventListener("click", async (e) => {
+  const a = e.target.dataset && e.target.dataset.a;
+  if (!a) return;
+  const tr = e.target.closest("tr"), uuid = tr.dataset.uuid;
+  const get = (k) => tr.querySelector('[data-k="' + k + '"]');
+  if (a === "del") {
+    await act(() => api("/aliases/" + encodeURIComponent(uuid), "DELETE"), "別名を外しました");
+  } else {
+    const body = { alias: get("alias").value.trim(), label: get("label").value.trim(), is_default: get("is_default").checked, watch: get("watch").checked };
+    if (!(await act(() => api("/aliases/" + encodeURIComponent(uuid), "PUT", body), "保存しました"))) return;
+  }
+  await reload();
+});
+
+async function reload() {
+  try { view = await api("/settings"); }
+  catch (e) { $("status").innerHTML = '<span class="err">' + esc(e.message) + "</span>"; return; }
+  renderStatus(); renderSettings(); renderPlaces();
+  await renderTiles(false);
+}
+
+$("saveSettings").onclick = async () => {
+  const body = {};
+  for (const k of NUM) body[k] = Number($(k).value);
+  for (const k of BOOL) body[k] = $(k).checked;
+  for (const k of STR) body[k] = $(k).value;
+  if (await act(() => api("/settings", "PUT", body), "保存しました")) reload();
+};
+$("test").onclick = () => act(() => api("/test-notify", "POST", { event: $("testEvent").value, place: $("testPlace").value }), (r) => r.result || (r.accepted ? "届けました" : "届けませんでした（" + r.reason + "）")).then(reload);
+$("addPlace").onclick = () => { const box = $("places"); if (!box.querySelector(".place")) box.innerHTML = ""; box.appendChild(placeForm("", {})); };
+$("loadTiles").onclick = () => renderTiles(true);
+$("pollNow").onclick = () => act(() => api("/poll", "POST", {}), (r) => "読みました（出来事 " + r.fired + " 件）").then(reload);
+$("toAccount").onclick = () => call("host.navigate", { path: "/settings/plugins" }).catch(() => {});
+$("import").onclick = async (e) => {
+  if (!armed(e.target, "もう一度押すと置き換えて取り込む")) return;
+  const r = await act(() => api("/import", "POST", { dir: $("importDir").value }),
+    (r) => "取り込みました（移動 " + r.events + " 件・測位点 " + r.fixes + " 点・登録地 " + r.places + "・別名 " + r.aliases + "）");
+  if (r) reload();
+};
+
+call("host.getContext").then((ctx) => { document.documentElement.dataset.theme = ctx.theme; }).catch(() => {});
+call("host.listBots").then((bots) => {
+  const sel = $("notify_bot_id");
+  for (const b of bots) { const o = document.createElement("option"); o.value = b.id; o.textContent = b.name; sel.appendChild(o); }
+  if (view) sel.value = view.settings.notify_bot_id || "";
+}).catch(() => {});
+reload();
+</script>
+</body>
+</html>
