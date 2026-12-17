@@ -9,7 +9,7 @@ import { TileService } from "../src/service.js";
 import { Store } from "../src/store.js";
 import { TileClient, type TileInfo } from "../src/tile-client.js";
 import { createToolDriver } from "../src/tools.js";
-import { buildNotification, type Notification, Watcher } from "../src/watcher.js";
+import { buildNotification, generalInstructions, type Notification, Watcher } from "../src/watcher.js";
 
 const HOME: Place = { label: "自宅", lat: 35.0, lon: 139.0, radius_m: 250, notify_enter: true, notify_exit: true, instruction: "家の指示", sort: 0 };
 const silent = { info() {}, warn() {}, error() {} };
@@ -123,10 +123,10 @@ describe("watcher", () => {
     expect(sent).toHaveLength(0);
   });
 
-  it("知らせる Bot がなければ届けない", async () => {
+  it("知らせる Bot がなければ試しの知らせは届けない", async () => {
     const { store, watcher } = setup();
     store.putSettings({ notify_bot_id: "" });
-    const r = await watcher.notify(
+    const r = await watcher.testNotify(
       { id: 1, detected_at: "", last_seen: null, tile: "me", uuid: "u1", event: "enter", place: "home", latitude: 35, longitude: 139, accuracy_m: 10, distance_m: 0 },
       { uuid: "u1", alias: "me", label: "", is_default: true, watch: true },
       null,
@@ -137,19 +137,104 @@ describe("watcher", () => {
   });
 
   it("知らせの本文と指示", () => {
-    const n = buildNotification(
-      { id: 7, detected_at: "", last_seen: null, tile: "me", uuid: "u1", event: "enter", place: "home", latitude: 35, longitude: 139, accuracy_m: 12.4, distance_m: 800 },
-      { alias: "me", label: "" },
-      null,
-      "home",
-      { home: HOME },
-      { ...new Store(":memory:").getSettings(), default_instruction: "短く" },
-      new Date("2026-12-17T08:05:00+09:00"),
-    );
-    expect(n.instruction).toBe("短く\n家の指示");
+    const ev = { id: 7, detected_at: "", last_seen: null, tile: "me", uuid: "u1", event: "enter", place: "home", latitude: 35, longitude: 139, accuracy_m: 12.4, distance_m: 800 } as const;
+    const n = buildNotification({ ...ev }, { alias: "me", label: "" }, null, "home", { home: HOME }, new Date("2026-12-17T08:05:00+09:00"));
+    expect(generalInstructions({ ...ev }, { ...new Store(":memory:").getSettings(), default_instruction: "短く" }, { home: HOME })).toEqual(["短く", "家の指示"]);
     expect(n.payload.split("\n")[0]).toBe("me が 自宅 に到着しました（登録地の外 → 自宅）");
     expect(n.payload).toContain("時刻: 2026-12-17 08:05（日本時間）");
     expect(n.payload).toContain("誤差: 約 12 m");
+    expect(n.dedupeKey).toBe("event:7");
+  });
+});
+
+describe("見張りの依頼", () => {
+  const leaveHome = async (fake: FakeClient, watcher: Watcher, t = "01:02") => {
+    fake.set("u1", 35.0, 139.0, "2026-12-17T01:00:00.000Z");
+    await watcher.pollOnce();
+    fake.set("u1", north(1000), 139.0, `2026-12-17T${t}:00.000Z`);
+    return watcher.pollOnce();
+  };
+
+  it("条件に合うと依頼元に届き、1 回だけの依頼は消える。同じ Bot への知らせは 1 通にまとめる", async () => {
+    const { fake, watcher, service, sent } = setup();
+    service.listBots = async () => [{ id: "bot1", name: "ロボ花音" }, { id: "bot2", name: "予定マン" }];
+    const w1 = await service.addWatch({ event: "exit", place: "home", tell: "傘の確認を促す" }, "bot2");
+    await service.addWatch({ event: "enter", place: "home", tell: "おかえり" }, "bot2");
+    await service.addWatch({ event: "any", tell: "毎回", repeat: true, bot_id: "ロボ花音" }, "bot2");
+    expect(w1).toMatchObject({ bot_id: "bot2", event: "exit", place: "home", tile: null, repeat: false, created_by: "bot2" });
+    expect(w1.expires_at).toBe("2026-12-18T03:00:00.000Z");
+
+    await leaveHome(fake, watcher);
+    expect(sent.map((x) => x.botId).sort()).toEqual(["bot1", "bot2"]);
+    const toBot2 = sent.find((x) => x.botId === "bot2")!.n;
+    expect(toBot2.instruction).toContain(`見張りの依頼（id: ${w1.id}、自宅に出たら、1 回だけの依頼で、これで終わりです）`);
+    expect(toBot2.instruction).toContain("依頼の内容: 傘の確認を促す");
+    const toBot1 = sent.find((x) => x.botId === "bot1")!.n;
+    expect(toBot1.instruction.split("\n\n")).toHaveLength(2); // 家の指示 ＋ 見張り
+    expect(toBot1.instruction).toContain("家の指示");
+    expect(toBot1.instruction).toContain("毎回知らせる依頼です");
+
+    const left = service.watches();
+    expect(left.map((w) => w.event).sort()).toEqual(["any", "enter"]);
+    expect(left.find((w) => w.event === "any")!.last_fired).not.toBeNull();
+  });
+
+  it("知らせない時間帯でも依頼は届く。知らせ全体がオフなら届かない。期限が切れたら消える", async () => {
+    let now = new Date("2026-12-17T23:30:00+09:00");
+    const { store, fake, watcher, service, sent } = setup(() => now);
+    store.putSettings({ quiet_start: "23:00", quiet_end: "07:00" });
+    await service.addWatch({ event: "exit", place: "home" }, "bot2");
+    await leaveHome(fake, watcher);
+    expect(sent.map((x) => x.botId)).toEqual(["bot2"]);
+
+    store.putSettings({ notify_enabled: false });
+    await service.addWatch({ event: "enter", repeat: true }, "bot2");
+    fake.set("u1", 35.0, 139.0, "2026-12-17T01:10:00.000Z");
+    await watcher.pollOnce();
+    expect(sent).toHaveLength(1);
+
+    await service.addWatch({ event: "any", hours: 1 }, "bot2");
+    now = new Date("2026-12-18T01:00:00+09:00");
+    expect(service.watches().map((w) => w.event)).toEqual(["enter"]);
+  });
+
+  it("Tile や場所が違えば届かない", async () => {
+    const { store, fake, watcher, service, sent } = setup();
+    store.putPlace("office", { ...HOME, label: "会社", lat: 36 });
+    store.putAlias({ uuid: "u2", alias: "wallet", label: "財布", is_default: false, watch: true });
+    await service.addWatch({ event: "exit", place: "office" }, "bot2");
+    await service.addWatch({ event: "exit", tile: "wallet" }, "bot2");
+    await leaveHome(fake, watcher);
+    expect(sent.map((x) => x.botId)).toEqual(["bot1"]); // いつもの知らせだけ
+    expect(service.watches()).toHaveLength(2);
+  });
+
+  it("登録の入力を確かめる", async () => {
+    const { store, service } = setup();
+    service.listBots = async () => [{ id: "bot2", name: "予定マン" }];
+    await expect(service.addWatch({ event: "exit", place: "station" }, "bot2")).rejects.toThrow("登録地 'station' がありません");
+    await expect(service.addWatch({ event: "move", place: "home" }, "bot2")).rejects.toThrow("place を付けられません");
+    await expect(service.addWatch({ event: "arrive" }, "bot2")).rejects.toThrow("event は");
+    await expect(service.addWatch({ event: "exit" }, "nobody")).rejects.toThrow("Bot 'nobody' がありません");
+    await expect(service.addWatch({ event: "exit" })).rejects.toThrow("bot_id");
+    await expect(service.addWatch({ tile: "wallet" }, "bot2")).rejects.toThrow("別名がありません");
+    store.putAlias({ uuid: "u2", alias: "wallet", label: "", is_default: false, watch: false });
+    await expect(service.addWatch({ tile: "wallet" }, "bot2")).rejects.toThrow("見張っていません");
+    expect((await service.addWatch({ event: "exit", hours: 0 }, "予定マン")).expires_at).toBeNull();
+    expect(() => service.removeWatch("zzz")).toThrow("not found");
+  });
+
+  it("道具から登録すると、依頼元は呼んだ Bot になる", async () => {
+    const { service } = setup();
+    const driver = createToolDriver(() => service, { invalid });
+    const r = await driver.execute({} as never, "tile_watch_add", { event: "exit", place: "home", tell: "知らせて" }, { agentId: "bot9" } as never);
+    const body = JSON.parse((r.content[0] as { text: string }).text);
+    expect(body.registered).toMatchObject({ bot_id: "bot9", event: "exit", place: "home", tile: "（既定の Tile）" });
+    const txt = async (tool: string, args: object) => ((await driver.execute({} as never, tool, args, {} as never)).content[0] as { text: string }).text;
+    const list = JSON.parse(await txt("tile_watch_list", {}));
+    expect(list).toHaveLength(1);
+    await driver.execute({} as never, "tile_watch_remove", { id: body.registered.id }, {} as never);
+    expect(await txt("tile_watch_list", {})).toBe("見張りの依頼はありません");
   });
 });
 

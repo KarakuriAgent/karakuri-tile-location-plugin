@@ -78,6 +78,24 @@ td input[type="text"] { width:100%; min-width:70px; }
   </section>
 
   <section class="card">
+    <h2>見張りの依頼</h2>
+    <div class="hint">「〇〇したら知らせて」の依頼です。条件に合うと、選んだ Bot に知らせが届きます。Bot が道具（tile_watch_add）で登録することもできます。知らせない時間帯や、登録地ごとの知らせの設定に関係なく届きます。</div>
+    <div id="watches" style="margin-top:8px"></div>
+    <details style="margin-top:8px">
+      <summary>見張りを追加</summary>
+      <div class="grid" style="margin-top:8px">
+        <label class="f">知らせる Bot<select id="w_bot"></select></label>
+        <label class="f">いつ<select id="w_event"><option value="enter">着いたら</option><option value="exit">出たら</option><option value="any">どちらでも</option><option value="move">登録地の外で大きく動いたら</option></select></label>
+        <label class="f">どこ<select id="w_place"></select></label>
+        <label class="f">期限（時間、0 で無期限）<input type="number" id="w_hours" value="24" min="0"></label>
+        <label class="c"><input type="checkbox" id="w_repeat"> 毎回知らせる</label>
+      </div>
+      <label class="f" style="margin-top:8px">何をしてほしいか<textarea id="w_tell" placeholder="例: 出発を知らせて傘の確認を促す"></textarea></label>
+      <div class="row" style="margin-top:6px"><button class="primary" id="addWatch">追加</button></div>
+    </details>
+  </section>
+
+  <section class="card">
     <h2>登録地</h2>
     <div id="places"></div>
     <div class="row" style="margin-top:8px"><button id="addPlace">登録地を追加</button></div>
@@ -220,6 +238,34 @@ function renderPlaces() {
   for (const [n, p] of entries) box.appendChild(placeForm(n, p));
 }
 
+let bots = [];
+const botName = (id) => (bots.find((b) => b.id === id) || {}).name || id;
+const EVW = { enter: "着いたら", exit: "出たら", move: "大きく動いたら", any: "動きがあったら" };
+function renderWatches() {
+  const box = $("watches");
+  const list = view.watches || [];
+  box.innerHTML = list.length
+    ? "<table><tr><th>知らせる Bot</th><th>条件</th><th>内容</th><th>期限</th><th></th></tr>" + list.map((w) =>
+        '<tr data-id="' + esc(w.id) + '"><td>' + esc(botName(w.bot_id)) + "</td><td>" +
+        esc((w.tile ? w.tile + " が " : "") + (w.place ? ((view.places[w.place] || {}).label || w.place) + "に" : "") + EVW[w.event]) + (w.repeat ? "（毎回）" : "") +
+        "</td><td>" + esc(w.tell) + "</td><td>" + (w.expires_at ? hhmm(w.expires_at) : "無期限") +
+        '</td><td><button class="danger" data-a="delw">取り消す</button></td></tr>').join("") + "</table>"
+    : '<div class="muted">いまはありません</div>';
+  $("w_bot").innerHTML = bots.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.name) + "</option>").join("");
+  if (view.settings.notify_bot_id) $("w_bot").value = view.settings.notify_bot_id;
+  $("w_place").innerHTML = '<option value="">どこでも</option>' + Object.entries(view.places).map(([n, p]) => '<option value="' + esc(n) + '">' + esc(p.label || n) + "</option>").join("");
+}
+$("watches").addEventListener("click", async (e) => {
+  if (!(e.target.dataset && e.target.dataset.a === "delw")) return;
+  const id = e.target.closest("tr").dataset.id;
+  if (await act(() => api("/watches/" + encodeURIComponent(id), "DELETE"), "取り消しました")) reload();
+});
+$("addWatch").onclick = async () => {
+  const event = $("w_event").value;
+  const body = { bot_id: $("w_bot").value, event, place: event === "move" ? "" : $("w_place").value, tell: $("w_tell").value, hours: Number($("w_hours").value), repeat: $("w_repeat").checked };
+  if (await act(() => api("/watches", "POST", body), "追加しました")) { $("w_tell").value = ""; reload(); }
+};
+
 async function renderTiles(refresh) {
   const t = $("tiles");
   let list;
@@ -257,7 +303,7 @@ $("tiles").addEventListener("click", async (e) => {
 async function reload() {
   try { view = await api("/settings"); }
   catch (e) { $("status").innerHTML = '<span class="err">' + esc(e.message) + "</span>"; return; }
-  renderStatus(); renderSettings(); renderPlaces();
+  renderStatus(); renderSettings(); renderPlaces(); renderWatches();
   await renderTiles(false);
 }
 
@@ -281,9 +327,11 @@ $("import").onclick = async (e) => {
 };
 
 call("host.getContext").then((ctx) => { document.documentElement.dataset.theme = ctx.theme; }).catch(() => {});
-call("host.listBots").then((bots) => {
+call("host.listBots").then((list) => {
+  bots = list;
+  if (view) renderWatches();
   const sel = $("notify_bot_id");
-  for (const b of bots) { const o = document.createElement("option"); o.value = b.id; o.textContent = b.name; sel.appendChild(o); }
+  for (const b of list) { const o = document.createElement("option"); o.value = b.id; o.textContent = b.name; sel.appendChild(o); }
   if (view) sel.value = view.settings.notify_bot_id || "";
 }).catch(() => {});
 reload();

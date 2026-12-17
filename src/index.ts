@@ -85,6 +85,7 @@ const plugin: KarakuriPlugin = {
       const r = await rt.bots.deliverEvent({ botId, sourceName: "Tile", instruction: n.instruction || undefined, payload: n.payload, dedupeKey: n.dedupeKey });
       return r.accepted ? { accepted: true } : { accepted: false, reason: r.reason };
     };
+    if (running) running.service.listBots = () => rt.bots.list();
     running?.watcher.start();
   },
 

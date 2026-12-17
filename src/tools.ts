@@ -2,7 +2,7 @@
 import type { ToolDefinition, ToolDriver, ToolResult } from "@karakuri/plugin-sdk";
 import { jstDateTime } from "./geo.js";
 import type { TileService } from "./service.js";
-import type { Fix, MoveEvent } from "./store.js";
+import type { Fix, MoveEvent, Watch } from "./store.js";
 import { TileError } from "./tile-client.js";
 
 const TILE_ARG = {
@@ -74,6 +74,39 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: { type: "object", properties: {} },
   },
   {
+    name: "tile_watch_add",
+    label: "Tile の見張りを頼む",
+    description:
+      "「自宅を出たら教えて」「駅に着いたら知らせて」のような見張りを登録します。条件に合うと、bot_id の Bot（省略するとあなた）に知らせが届きます。place は登録地の ID（tile_places で確認）。登録地にない場所は、先に tile_put_place で登録します。登録したら id・条件・期限を依頼元に伝えます。",
+    defaultAction: "allow",
+    inputSchema: {
+      type: "object",
+      properties: {
+        event: { type: "string", enum: ["enter", "exit", "move", "any"], description: "enter=着いたら、exit=出たら、move=登録地の外で大きく動いたら、any=どれでも（既定）" },
+        place: { type: "string", description: "登録地の ID（例: home）。省略するとどの登録地でも" },
+        tile: TILE_ARG,
+        tell: { type: "string", description: "知らせるときに何をしてほしいか（例: 出発を知らせて傘の確認を促す）" },
+        bot_id: { type: "string", description: "知らせる先の Bot の id か名前。省略するとあなた自身" },
+        hours: { type: "number", description: "有効な時間。既定 24、0 で無期限" },
+        repeat: { type: "boolean", description: "true なら条件に合うたびに毎回知らせる。既定は 1 回で終わり" },
+      },
+    },
+  },
+  {
+    name: "tile_watch_list",
+    label: "Tile の見張りの一覧",
+    description: "登録されている見張りの依頼（期限内のもの）を返します。",
+    defaultAction: "allow",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "tile_watch_remove",
+    label: "Tile の見張りを取り消す",
+    description: "見張りの依頼を id で取り消します。",
+    defaultAction: "allow",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  },
+  {
     name: "tile_put_place",
     label: "Tile の登録地を追加・変更",
     description:
@@ -142,6 +175,20 @@ function eventView(e: MoveEvent) {
   };
 }
 
+function watchView(w: Watch) {
+  return {
+    id: w.id,
+    bot_id: w.bot_id,
+    event: w.event,
+    place: w.place,
+    tile: w.tile ?? "（既定の Tile）",
+    tell: w.tell,
+    repeat: w.repeat,
+    expires_jst: jst(w.expires_at) ?? "無期限",
+    last_fired_jst: jst(w.last_fired),
+  };
+}
+
 /** 測位点を短い行にする（トークンを抑える） */
 function trackText(tile: string, pts: Fix[]): string {
   if (!pts.length) return `${tile}: この範囲の測位点はありません`;
@@ -171,7 +218,7 @@ export function createToolDriver(getService: () => TileService | undefined, help
       return TOOL_DEFINITIONS;
     },
 
-    async execute(_p, tool, rawArgs) {
+    async execute(_p, tool, rawArgs, ctx) {
       const a = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Args;
       const s = svc();
       try {
@@ -198,6 +245,19 @@ export function createToolDriver(getService: () => TileService | undefined, help
             const v = s.settingsView();
             const { notify_bot_id: _bot, ...settings } = v.settings;
             return text({ places: v.places, settings, aliases: v.aliases });
+          }
+          case "tile_watch_add": {
+            const w = await s.addWatch(a, ctx?.agentId);
+            return text({ registered: watchView(w) });
+          }
+          case "tile_watch_list": {
+            const list = s.watches();
+            return text(list.length ? list.map(watchView) : "見張りの依頼はありません");
+          }
+          case "tile_watch_remove": {
+            const id = str(a.id);
+            if (!id) throw helpers.invalid("id が必要です");
+            return text(s.removeWatch(id));
           }
           case "tile_put_place": {
             const id = str(a.id);

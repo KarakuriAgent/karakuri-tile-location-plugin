@@ -47,6 +47,10 @@ export function buildRoutes(app: PluginAuthedRouter, d: RouteDeps): void {
   app.put("/aliases/:uuid", async (c) => c.json(svc().putAlias(c.req.param("uuid"), await body(c))));
   app.delete("/aliases/:uuid", (c) => c.json(svc().deleteAlias(c.req.param("uuid"))));
 
+  app.get("/watches", (c) => c.json({ watches: svc().watches() }));
+  app.post("/watches", async (c) => c.json(await svc().addWatch(await body(c))));
+  app.delete("/watches/:id", (c) => c.json(svc().removeWatch(c.req.param("id"))));
+
   app.post("/test-notify", async (c) => c.json(await svc().testNotify(await body(c))));
 
   app.post("/poll", async (c) => {

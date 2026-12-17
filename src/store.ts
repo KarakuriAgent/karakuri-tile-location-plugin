@@ -64,6 +64,19 @@ CREATE TABLE IF NOT EXISTS tiles (
   is_default  INTEGER NOT NULL DEFAULT 0,
   watch       INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS watches (
+  id          TEXT PRIMARY KEY,
+  bot_id      TEXT NOT NULL,
+  event       TEXT NOT NULL,
+  place       TEXT,
+  tile        TEXT,
+  tell        TEXT NOT NULL DEFAULT '',
+  repeat      INTEGER NOT NULL DEFAULT 0,
+  expires_at  TEXT,
+  created_at  TEXT NOT NULL,
+  created_by  TEXT,
+  last_fired  TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -147,6 +160,27 @@ export interface Fix {
   longitude: number;
   accuracy_m: number | null;
   place: string | null;
+}
+
+/** 「〇〇したら知らせて」の依頼。条件に合ったら bot_id の Bot を起こす */
+export interface Watch {
+  id: string;
+  bot_id: string;
+  /** enter・exit・move・any（どれでも） */
+  event: "enter" | "exit" | "move" | "any";
+  /** 登録地の ID。null ならどこでも */
+  place: string | null;
+  /** Tile の別名。null なら既定の Tile */
+  tile: string | null;
+  /** 知らせるときに添える、依頼の内容 */
+  tell: string;
+  repeat: boolean;
+  /** UTC ISO。null なら無期限 */
+  expires_at: string | null;
+  created_at: string;
+  /** 登録した Bot（依頼元と違うことがある） */
+  created_by: string | null;
+  last_fired: string | null;
 }
 
 type Row = Record<string, SQLInputValue>;
@@ -291,6 +325,25 @@ export class Store {
   counts(): { events: number; fixes: number } {
     const n = (t: string) => Number((this.db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n);
     return { events: n("events"), fixes: n("fixes") };
+  }
+
+  // ── 見張りの依頼 ──
+  /** 期限切れを消してから返す */
+  watches(now: string): Watch[] {
+    this.db.prepare("DELETE FROM watches WHERE expires_at IS NOT NULL AND expires_at<=?").run(now);
+    return (this.db.prepare("SELECT * FROM watches ORDER BY created_at, id").all() as unknown as Watch[]).map((w) => ({ ...w, repeat: !!w.repeat }));
+  }
+
+  addWatch(w: Watch): void {
+    this.insert("INSERT", "watches", { ...w, repeat: w.repeat ? 1 : 0 } as unknown as Row);
+  }
+
+  deleteWatch(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM watches WHERE id=?").run(id).changes) > 0;
+  }
+
+  markWatchFired(id: string, at: string): void {
+    this.db.prepare("UPDATE watches SET last_fired=? WHERE id=?").run(at, id);
   }
 
   // ── その他 ──

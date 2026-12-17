@@ -1,6 +1,7 @@
 // 道具と画面の API が共通で使う処理
+import { randomBytes } from "node:crypto";
 import { classify, HHMM, jstDate, timeRange } from "./geo.js";
-import { PLACE_DEFAULTS, SETTINGS_DEFAULTS, type Settings, type Store, type TileAlias } from "./store.js";
+import { PLACE_DEFAULTS, SETTINGS_DEFAULTS, type Settings, type Store, type TileAlias, type Watch } from "./store.js";
 import type { TileClient, TileInfo } from "./tile-client.js";
 import type { Watcher } from "./watcher.js";
 
@@ -22,7 +23,15 @@ export interface LocationView extends TileView {
 const PLACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ALIAS_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
+export interface BotSummary {
+  id: string;
+  name: string;
+}
+
 export class TileService {
+  /** start でつなぐ。Bot の一覧（見張りの依頼元を確かめる） */
+  listBots: (() => Promise<BotSummary[]>) | undefined;
+
   constructor(
     readonly store: Store,
     readonly client: TileClient,
@@ -138,7 +147,14 @@ export class TileService {
   }
 
   settingsView() {
-    return { settings: this.store.getSettings(), places: this.store.places(), aliases: this.store.aliases(), watcher: this.watcher.health(), counts: this.store.counts() };
+    return {
+      settings: this.store.getSettings(),
+      places: this.store.places(),
+      aliases: this.store.aliases(),
+      watches: this.watches(),
+      watcher: this.watcher.health(),
+      counts: this.store.counts(),
+    };
   }
 
   updateSettings(raw: Record<string, unknown>): Settings {
@@ -213,6 +229,63 @@ export class TileService {
     return { deleted: uuid };
   }
 
+  // ── 見張りの依頼 ──
+  watches(): Watch[] {
+    return this.store.watches(this.now().toISOString());
+  }
+
+  /** 「〇〇したら知らせて」を登録する。bot_id が依頼元（条件に合ったら起こす Bot） */
+  async addWatch(raw: Record<string, unknown>, createdBy?: string): Promise<Watch> {
+    const event = raw.event ?? "any";
+    if (event !== "enter" && event !== "exit" && event !== "move" && event !== "any") throw this.invalid("event は enter・exit・move・any のどれかです");
+    const place = typeof raw.place === "string" && raw.place.trim() ? raw.place.trim() : null;
+    if (place && !this.store.places()[place]) {
+      throw this.invalid(`登録地 '${place}' がありません。登録地の ID は ${Object.keys(this.store.places()).join("・") || "（まだありません）"} です`);
+    }
+    if (place && event === "move") throw this.invalid("move（登録地の外での移動）には place を付けられません");
+    let tile: string | null = null;
+    if (typeof raw.tile === "string" && raw.tile.trim() && raw.tile.trim() !== "default") {
+      const a = this.resolveAlias(raw.tile.trim());
+      if (!a) throw this.invalid(`Tile '${raw.tile}' に別名がありません`);
+      if (!a.watch) throw this.invalid(`Tile '${a.alias}' は見張っていません。設定で「見張る」をオンにしてください`);
+      tile = a.alias;
+    } else if (!this.store.aliases().some((a) => a.is_default && a.watch)) {
+      throw this.invalid("既定の Tile がないか、見張っていません。設定で既定と「見張る」をオンにしてください");
+    }
+    const botId = typeof raw.bot_id === "string" && raw.bot_id.trim() ? raw.bot_id.trim() : createdBy;
+    if (!botId) throw this.invalid("知らせる先の Bot（bot_id）が必要です");
+    if (this.listBots) {
+      const bots = await this.listBots();
+      const want = botId.replace(/^@/, "").toLowerCase();
+      const hit = bots.find((b) => b.id.toLowerCase() === want) ?? bots.find((b) => b.name.toLowerCase() === want);
+      if (!hit) throw this.invalid(`Bot '${botId}' がありません`);
+      raw = { ...raw, bot_id: hit.id };
+    }
+    const hours = raw.hours == null ? 24 : Number(raw.hours);
+    if (!Number.isFinite(hours) || hours < 0 || hours > 24 * 366) throw this.invalid("hours は 0（無期限）〜 8784 にしてください");
+    const now = this.now();
+    const w: Watch = {
+      id: randomBytes(3).toString("hex"),
+      bot_id: (raw.bot_id as string | undefined) ?? botId,
+      event,
+      place,
+      tile,
+      tell: String(raw.tell ?? "").trim().slice(0, 1000),
+      repeat: raw.repeat === true,
+      expires_at: hours > 0 ? new Date(now.getTime() + hours * 3_600_000).toISOString() : null,
+      created_at: now.toISOString(),
+      created_by: createdBy ?? null,
+      last_fired: null,
+    };
+    this.store.addWatch(w);
+    return w;
+  }
+
+  removeWatch(id: string) {
+    if (!this.store.deleteWatch(id)) throw this.notFound("見張りの依頼", id);
+    return { deleted: id };
+  }
+
   /** 試しに知らせる（履歴には残さない） */
   async testNotify(raw: Record<string, unknown>) {
     const event = raw.event ?? "exit";
@@ -237,7 +310,7 @@ export class TileService {
     } as const;
     const from = event === "exit" ? (place ?? null) : null;
     const to = event === "enter" ? (place ?? null) : null;
-    const r = await this.watcher.notify({ ...ev }, alias, from, to, this.store.getSettings(), true);
+    const r = await this.watcher.testNotify({ ...ev }, alias, from, to, this.store.getSettings());
     return { ...r, result: this.watcher.lastNotify?.result };
   }
 }

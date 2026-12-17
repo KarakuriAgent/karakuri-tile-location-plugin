@@ -1,6 +1,6 @@
 // 見張り：見張る Tile の位置を定期的に読み、全測位点を記録し、登録地への出入りと大きな移動を見つけて Bot に知らせる
 import { classify, haversineM, inQuietHours, jstDateTime, type Place } from "./geo.js";
-import type { MoveEvent, Settings, Store, TileAlias } from "./store.js";
+import type { MoveEvent, Settings, Store, TileAlias, Watch } from "./store.js";
 import type { TileClient } from "./tile-client.js";
 
 export interface Logger {
@@ -158,27 +158,65 @@ export class Watcher {
         const ev: MoveEvent = { ...e, id: this.store.addEvent(e) };
         this.log.info("event", { tile: ev.tile, event: ev.event, place: ev.place, distance_m: ev.distance_m });
         fired.push(ev);
-        if (shouldNotify(ev, cfg, places, this.now())) await this.notify(ev, alias, prevPlace, place, cfg);
+        await this.dispatch(ev, alias, prevPlace, place, cfg, places);
       }
     }
     return fired;
   }
 
-  async notify(ev: MoveEvent, alias: TileAlias, from: string | null, to: string | null, cfg: Settings, test = false): Promise<{ accepted: boolean; reason?: string }> {
+  /** 1 つの出来事を、知らせる Bot と、条件に合う見張りの依頼元に届ける。同じ Bot へは 1 通にまとめる */
+  async dispatch(ev: MoveEvent, alias: TileAlias, from: string | null, to: string | null, cfg: Settings, places: Record<string, Place>): Promise<void> {
+    if (!cfg.notify_enabled) return;
+    const now = this.now();
+    const targets = new Map<string, { instructions: string[]; watches: Watch[] }>();
+    const target = (botId: string) => {
+      let t = targets.get(botId);
+      if (!t) targets.set(botId, (t = { instructions: [], watches: [] }));
+      return t;
+    };
+    if (cfg.notify_bot_id && shouldNotify(ev, cfg, places, now)) target(cfg.notify_bot_id).instructions.push(...generalInstructions(ev, cfg, places));
+    const defaultAlias = this.store.aliases().find((a) => a.is_default)?.alias ?? null;
+    for (const w of this.store.watches(now.toISOString())) {
+      if (!watchMatches(w, ev, defaultAlias)) continue;
+      const t = target(w.bot_id);
+      t.watches.push(w);
+      t.instructions.push(watchInstruction(w, places));
+    }
+    if (!targets.size) return;
+    const n = buildNotification(ev, alias, from, to, places, now);
+    const results: string[] = [];
+    for (const [botId, t] of targets) {
+      const r = await this.send(botId, { ...n, instruction: t.instructions.join("\n\n") });
+      results.push(`${botId}: ${r.accepted ? "届けました" : `届けませんでした（${r.reason}）`}`);
+      if (!r.accepted) continue;
+      for (const w of t.watches) {
+        if (w.repeat) this.store.markWatchFired(w.id, now.toISOString());
+        else this.store.deleteWatch(w.id);
+      }
+    }
+    this.lastNotify = { at: now.toISOString(), result: results.join("、") };
+  }
+
+  /** 試しに、知らせる Bot へ送る（記録や見張りの依頼には触れない） */
+  async testNotify(ev: MoveEvent, alias: TileAlias, from: string | null, to: string | null, cfg: Settings): Promise<{ accepted: boolean; reason?: string }> {
     const at = this.now().toISOString();
     if (!cfg.notify_bot_id) {
       this.lastNotify = { at, result: "知らせる Bot が選ばれていません" };
       return { accepted: false, reason: "no_bot" };
     }
-    const n = buildNotification(ev, alias, from, to, this.store.places(), cfg, this.now(), test);
+    const places = this.store.places();
+    const n = buildNotification(ev, alias, from, to, places, this.now(), true);
+    const r = await this.send(cfg.notify_bot_id, { ...n, instruction: generalInstructions(ev, cfg, places).join("\n\n") });
+    this.lastNotify = { at, result: r.accepted ? "届けました" : `届けませんでした（${r.reason}）` };
+    return r;
+  }
+
+  private async send(botId: string, n: Notification): Promise<{ accepted: boolean; reason?: string }> {
     try {
-      const r = await this.deliver(cfg.notify_bot_id, n);
-      this.lastNotify = { at, result: r.accepted ? "届けました" : `届けませんでした（${r.reason}）` };
-      return r;
+      return await this.deliver(botId, n);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      this.lastNotify = { at, result: `失敗しました: ${msg}` };
-      this.log.warn("notify failed", { error: msg });
+      this.log.warn("notify failed", { botId, error: msg });
       return { accepted: false, reason: msg };
     }
   }
@@ -192,22 +230,39 @@ export function shouldNotify(ev: MoveEvent, cfg: Settings, places: Record<string
   return ev.event === "enter" ? p.notify_enter : p.notify_exit;
 }
 
+/** 見張りの依頼に合うか。依頼は知らせない時間帯や登録地ごとの知らせの設定に関係なく届ける */
+export function watchMatches(w: Watch, ev: MoveEvent, defaultAlias: string | null): boolean {
+  if (w.event !== "any" && w.event !== ev.event) return false;
+  if (w.place && w.place !== ev.place) return false;
+  return (w.tile ?? defaultAlias) === ev.tile;
+}
+
+export function generalInstructions(ev: MoveEvent, cfg: Settings, places: Record<string, Place>): string[] {
+  const target = ev.event === "move" ? null : ev.place;
+  return [cfg.default_instruction.trim(), target ? (places[target]?.instruction ?? "").trim() : ""].filter(Boolean);
+}
+
+export function watchInstruction(w: Watch, places: Record<string, Place>): string {
+  const ev = { enter: "着いたら", exit: "出たら", move: "大きく動いたら", any: "動きがあったら" }[w.event];
+  const where = w.place ? `${places[w.place]?.label ?? w.place}に` : w.event === "move" ? "" : "どこかに";
+  const once = w.repeat ? "毎回知らせる依頼です" : "1 回だけの依頼で、これで終わりです";
+  return `見張りの依頼（id: ${w.id}、${where}${ev}、${once}）に当てはまりました。依頼の内容: ${w.tell || "（なし）"}`;
+}
+
 export function buildNotification(
   ev: MoveEvent,
   alias: Pick<TileAlias, "alias" | "label">,
   from: string | null,
   to: string | null,
   places: Record<string, Place>,
-  cfg: Settings,
   now: Date,
   test = false,
-): Notification {
+): Omit<Notification, "instruction"> {
   const label = (p: string | null) => (p ? (places[p]?.label ?? p) : "登録地の外");
   const who = alias.label || alias.alias;
   const target = ev.event === "move" ? null : ev.place;
   const verb = { enter: "に到着", exit: "を出発", move: "付近へ移動" }[ev.event];
   const summary = `${test ? "【テスト】" : ""}${who} が${target ? ` ${label(target)} ` : ""}${verb}しました（${label(from)} → ${label(to)}）`;
-  const instructions = [cfg.default_instruction.trim(), target ? (places[target]?.instruction ?? "").trim() : ""].filter(Boolean);
   const lines = [
     summary,
     `出来事: tile.${ev.event}`,
@@ -218,9 +273,5 @@ export function buildNotification(
     ev.distance_m != null ? `前の記録点からの距離: 約 ${Math.round(ev.distance_m)} m` : "",
     ev.latitude != null && ev.longitude != null ? `地図: https://maps.google.com/?q=${ev.latitude},${ev.longitude}` : "",
   ].filter(Boolean);
-  return {
-    instruction: instructions.join("\n"),
-    payload: lines.join("\n"),
-    dedupeKey: test ? `test:${now.getTime()}` : `event:${ev.id}`,
-  };
+  return { payload: lines.join("\n"), dedupeKey: test ? `test:${now.getTime()}` : `event:${ev.id}` };
 }
