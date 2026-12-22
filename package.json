@@ -1,6 +1,7 @@
 {
   "name": "karakuri-tile-location-plugin",
   "version": "0.2.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
